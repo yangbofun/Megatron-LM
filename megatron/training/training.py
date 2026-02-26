@@ -2147,6 +2147,9 @@ def train(
             one_logger.store_set('get_e2e_base_metrics', get_e2e_base_metrics)
 
     prof = None
+    print(f"args.profile: {args.profile}, torch.distributed.get_rank() in args.profile_ranks: {torch.distributed.get_rank() in args.profile_ranks}, args.use_pytorch_profiler: {args.use_pytorch_profiler}", flush=True)
+    print(f"args.profile_step_start: {args.profile_step_start}, args.profile_step_end: {args.profile_step_end}", flush=True)
+    print(f"args.tensorboard_dir: {args.tensorboard_dir}", flush=True)
     if (
         args.profile
         and torch.distributed.get_rank() in args.profile_ranks

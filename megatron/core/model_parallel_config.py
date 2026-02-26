@@ -18,7 +18,8 @@ class ModelParallelConfig:
     ###################
     tensor_model_parallel_size: int = 1
     """Intra-layer model parallelism. Splits tensors across GPU ranks."""
-
+    kv_tensor_model_parallel_size: int = 1
+    """KV tensor model parallel size. Used to build KV replica groups."""
     pipeline_model_parallel_comm_backend: Optional[str] = None
     """Configuring backend option of pipeline parallel communication (e.g., nccl, ucc)
        If None, the default backend will be used.

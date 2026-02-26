@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 from abc import ABC, abstractmethod
+import logging
 from dataclasses import dataclass
 from typing import NoReturn, Optional, Tuple, Union
 
@@ -18,6 +19,7 @@ from megatron.core.parallel_state import (
     get_data_parallel_group,
     get_data_parallel_rank,
     get_data_parallel_world_size,
+    get_kv_tensor_model_parallel_group,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -46,6 +48,8 @@ try:
     from einops import rearrange
 except ImportError:
     rearrange = None
+
+logger = logging.getLogger(__name__)
 
 try:
     from flashattn_hopper.flash_attn_interface import _flash_attn_forward
@@ -150,7 +154,7 @@ class Attention(MegatronModule, ABC):
         self.kv_projection_size = self.config.kv_channels * self.config.num_query_groups
 
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp','kv_tp', 'cp'])
         else:
             assert hasattr(
                 pg_collection, 'tp'
@@ -158,15 +162,27 @@ class Attention(MegatronModule, ABC):
             assert hasattr(
                 pg_collection, 'cp'
             ), "Attention pg_collection must have cp process group"
+            assert hasattr(
+                pg_collection, 'kv_tp'
+            ), "Attention pg_collection must have kv_tp process group"
+
         self.pg_collection = pg_collection
 
         # Per attention head and per partition values
-        world_size = get_pg_size(self.pg_collection.tp)
+        tp_world_size = get_pg_size(self.pg_collection.tp)
+        kv_tp_world_size = get_pg_size(self.pg_collection.kv_tp)
+        if tp_world_size != kv_tp_world_size:
+            self.tp_and_kv_tp_not_same = True
+        else:
+            self.tp_and_kv_tp_not_same = False
         self.hidden_size_per_attention_head = divide(
             self.query_projection_size, self.config.num_attention_heads
         )
-        self.num_attention_heads_per_partition = divide(self.config.num_attention_heads, world_size)
-        self.num_query_groups_per_partition = divide(self.config.num_query_groups, world_size)
+        self.num_attention_heads_per_partition = divide(self.config.num_attention_heads, tp_world_size)
+        self.num_query_groups_per_partition = divide(self.config.num_query_groups, kv_tp_world_size)
+        self.num_query_groups_per_kv_partition = divide(
+            self.config.num_query_groups, kv_tp_world_size
+        )
 
         # To support both CUDA Graphs and key value with different hidden size
         self.key_hidden_size = self.hidden_size_per_attention_head
@@ -718,6 +734,8 @@ class Attention(MegatronModule, ABC):
                 self.k_layernorm is None or isinstance(self.k_layernorm, IdentityOp),
             ]
         )
+        if self.tp_and_kv_tp_not_same:
+            split_qkv = True
         # Check if fused_single_qkv_rope is requested but either unavailable or not
         # supported for the current use case.
         if self.attention_type != "cross":
@@ -953,19 +971,50 @@ class SelfAttention(Attention):
             pg_collection=pg_collection,
         )
 
-        self.linear_qkv = build_module(
-            submodules.linear_qkv,
-            self.config.hidden_size,
-            self.query_projection_size + 2 * self.kv_projection_size,
-            config=self.config,
-            init_method=self.config.init_method,
-            gather_output=False,
-            bias=self.config.add_bias_linear or self.config.add_qkv_bias,
-            skip_bias_add=False,
-            is_expert=False,
-            tp_comm_buffer_name='qkv',
-            tp_group=self.pg_collection.tp,
-        )
+        if self.tp_and_kv_tp_not_same:
+            self.linear_qkv = None
+            self.linear_q = build_module(
+                submodules.linear_qkv,
+                self.config.hidden_size,
+                self.query_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='q',
+                tp_group=self.pg_collection.tp,
+            )
+            self.linear_kv = build_module(
+                submodules.linear_qkv,
+                self.config.hidden_size,
+                2 * self.kv_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='kv',
+                tp_group=self.pg_collection.kv_tp,
+            )
+        else:
+            self.linear_q = None
+            self.linear_kv = None
+            self.linear_qkv = build_module(
+                submodules.linear_qkv,
+                self.config.hidden_size,
+                self.query_projection_size + 2 * self.kv_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='qkv',
+                tp_group=self.pg_collection.tp,
+            )
 
         if submodules.q_layernorm is not None:
             self.q_layernorm = build_module(
@@ -1063,6 +1112,43 @@ class SelfAttention(Attention):
         Derives `query`, `key` and `value` tensors from `hidden_states`. If `split_qkv=False`, then
         the unsplit mixed_qkv tensor is returned.
         """
+        if self.linear_qkv is None:
+            # Q: [sq, b, hp] where hp = hn * np_per_partition
+            query, _ = self.linear_q(hidden_states)
+            # KV: [sq, b, 2 * kv_projection_size / kv_tp_group] without gather
+            mixed_kv, _ = self.linear_kv(hidden_states)
+
+            # [sq, b, hp] --> [sq, b, np, hn]
+            query = query.view(
+                query.size(0),
+                query.size(1),
+                self.num_attention_heads_per_partition,
+                self.hidden_size_per_attention_head,
+            )
+
+            # [sq, b, 2 * kv_proj / kv_tp_group] --> [sq, b, ng_kv_local, 2 * hn]
+            new_kv_shape = mixed_kv.size()[:-1] + (
+                self.num_query_groups_per_kv_partition,
+                2 * self.hidden_size_per_attention_head,
+            )
+            mixed_kv = mixed_kv.view(*new_kv_shape)
+            split_arg_list = [
+                self.hidden_size_per_attention_head,
+                self.hidden_size_per_attention_head,
+            ]
+            if SplitAlongDim is not None:
+                (key, value) = SplitAlongDim(mixed_kv, 3, split_arg_list)
+            else:
+                (key, value) = torch.split(mixed_kv, split_arg_list, dim=3)
+
+            if self.q_layernorm is not None:
+                query = self.q_layernorm(query)
+            if self.k_layernorm is not None:
+                key = self.k_layernorm(key)
+            if self.config.test_mode:
+                self.run_realtime_tests()
+            return query, key, value
+
         # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
         mixed_qkv, _ = self.linear_qkv(hidden_states)
 
@@ -1122,7 +1208,11 @@ class SelfAttention(Attention):
 
     def _backward_qkv_proj(self):
         """Update weights for QKV projection layer"""
-        self.linear_qkv.backward_dw()
+        if self.linear_qkv is not None:
+            self.linear_qkv.backward_dw()
+        else:
+            self.linear_q.backward_dw()
+            self.linear_kv.backward_dw()
 
     def _backward_output_proj(self):
         """Update weights for output projection layer"""
@@ -1132,7 +1222,11 @@ class SelfAttention(Attention):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8."""
         from megatron.core.extensions.transformer_engine import set_save_original_input
 
-        set_save_original_input(self.linear_qkv)
+        if self.linear_qkv is not None:
+            set_save_original_input(self.linear_qkv)
+        else:
+            set_save_original_input(self.linear_q)
+            set_save_original_input(self.linear_kv)
 
 
 class CrossAttention(Attention):

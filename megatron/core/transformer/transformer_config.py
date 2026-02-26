@@ -756,10 +756,13 @@ class TransformerConfig(ModelParallelConfig):
             self.num_query_groups = self.num_attention_heads
 
         if self.num_query_groups % self.tensor_model_parallel_size != 0:
-            raise ValueError(
-                f"num_query_groups ({self.num_query_groups}) must be a multiple of "
-                f"tensor_model_parallel_size ({self.tensor_model_parallel_size})."
-            )
+            if self.tensor_model_parallel_size % self.num_query_groups != 0:
+                raise ValueError(
+                    f"num_query_groups ({self.num_query_groups}) must be a multiple of "
+                    f"tensor_model_parallel_size ({self.tensor_model_parallel_size}) or "
+                    "tensor_model_parallel_size must be divisible by num_query_groups to allow "
+                    "KV head replication."
+                )
 
         if self.fp8:
             # cannot support first last layer bf16 with delayed scaling

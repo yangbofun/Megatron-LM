@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 # Intra-layer model parallel group that the current rank belongs to.
 _TENSOR_MODEL_PARALLEL_GROUP = None
+# KV tensor model parallel group that the current rank belongs to.
+_KV_TENSOR_MODEL_PARALLEL_GROUP = None
+# KV tensor model parallel group ranks for current rank.
+_KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = None
 # Inter-layer model parallel group that the current rank belongs to.
 _PIPELINE_MODEL_PARALLEL_GROUP = None
 # Model parallel group (both intra- and pipeline) that the current rank belongs to.
@@ -80,6 +84,7 @@ _MPU_DATA_PARALLEL_WORLD_SIZE = None
 _MPU_DATA_PARALLEL_RANK = None
 _MPU_TENSOR_MODEL_PARALLEL_RANK = None
 _MPU_PIPELINE_MODEL_PARALLEL_RANK = None
+num_query_groups = None
 
 # A list of ranks that have a copy of the embedding.
 _EMBEDDING_GLOBAL_RANKS = None
@@ -530,6 +535,7 @@ def initialize_model_parallel(
     create_gloo_process_groups: bool = True,
     high_priority_stream_groups: Optional[List[str]] = None,
     sharp_enabled_group: Optional[str] = None,
+    kv_tensor_model_parallel_size: Optional[int] = None,
 ) -> None:
     """Initialize model data parallel groups.
 
@@ -643,6 +649,8 @@ def initialize_model_parallel(
             This option is only valid when use_sharp is True.
             By default (None), it is enabled from dp group.
             Available options (choose one): [dp, dp_replica]
+        kv_tensor_model_parallel_size (int, optional):
+            KV tensor model parallel size. Used to build KV replica groups.
 
     Let's say we have a total of 16 GPUs denoted by g0 ... g15 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -710,6 +718,10 @@ def initialize_model_parallel(
         _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = virtual_pipeline_model_parallel_size
 
     rank = torch.distributed.get_rank()
+
+
+
+ 
 
     nccl_comm_cfgs = {}
     if nccl_communicator_config_path is not None:
@@ -959,6 +971,37 @@ def initialize_model_parallel(
         if rank in ranks:
             _TENSOR_MODEL_PARALLEL_GROUP = group
             _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = ranks
+
+    # Build KV tensor model parallel groups (size = num_query_groups) for KV replication.
+    global _KV_TENSOR_MODEL_PARALLEL_GROUP
+    global _KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
+    assert (
+        _KV_TENSOR_MODEL_PARALLEL_GROUP is None
+    ), "kv tensor model parallel group is already initialized"
+
+    if kv_tensor_model_parallel_size is None or kv_tensor_model_parallel_size == tensor_model_parallel_size:
+        _KV_TENSOR_MODEL_PARALLEL_GROUP = _TENSOR_MODEL_PARALLEL_GROUP
+        _KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
+    else:
+        num_query_groups = kv_tensor_model_parallel_size
+
+        for ranks in decoder_rank_generator.get_ranks('tp'):
+            if len(ranks) % num_query_groups != 0:
+                raise RuntimeError(
+                    f"KV replica group expects tp size divisible by num_query_groups, got ranks={ranks}"
+                )
+            step = len(ranks) // num_query_groups
+            for i in range(step):
+                kv_group = [ranks[i + j * step] for j in range(num_query_groups)]
+                group = create_group(
+                    kv_group,
+                    timeout=timeout,
+                pg_options=get_nccl_options("kv_tp", nccl_comm_cfgs),
+                group_desc="KV_TENSOR_MODEL_PARALLEL_GROUP",
+                )
+                if rank in kv_group:
+                    _KV_TENSOR_MODEL_PARALLEL_GROUP = group
+                    _KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = kv_group
 
     # Build the pipeline model-parallel groups and embedding groups
     # (first and last rank in each pipeline model-parallel group).
@@ -1327,6 +1370,15 @@ def get_tensor_model_parallel_group(check_initialized=True):
     return _TENSOR_MODEL_PARALLEL_GROUP
 
 
+def get_kv_tensor_model_parallel_group(check_initialized=True):
+    """Get the KV tensor model parallel group the caller rank belongs to."""
+    if check_initialized:
+        assert (
+            _KV_TENSOR_MODEL_PARALLEL_GROUP is not None
+        ), "kv tensor model parallel group is not initialized"
+    return _KV_TENSOR_MODEL_PARALLEL_GROUP
+
+
 def get_pipeline_model_parallel_group(check_initialized=True):
     """Get the pipeline-model-parallel group the caller rank belongs to."""
     if check_initialized:
@@ -1512,6 +1564,11 @@ def get_tensor_model_parallel_rank():
     if _MPU_TENSOR_MODEL_PARALLEL_RANK is not None:
         return _MPU_TENSOR_MODEL_PARALLEL_RANK
     return get_tensor_model_parallel_group().rank()
+
+
+def get_kv_tensor_model_parallel_rank():
+    """Return caller's rank for the KV tensor-model-parallel group."""
+    return get_kv_tensor_model_parallel_group().rank()
 
 
 def get_pipeline_model_parallel_rank():
@@ -1958,6 +2015,15 @@ def destroy_model_parallel():
 
     global _TENSOR_MODEL_PARALLEL_GROUP
     _TENSOR_MODEL_PARALLEL_GROUP = None
+
+    global _KV_TENSOR_MODEL_PARALLEL_GROUP
+    _KV_TENSOR_MODEL_PARALLEL_GROUP = None
+
+    global _KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
+    _KV_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = None
+
+    global num_query_groups
+    num_query_groups = None
 
     global _PIPELINE_MODEL_PARALLEL_GROUP
     _PIPELINE_MODEL_PARALLEL_GROUP = None

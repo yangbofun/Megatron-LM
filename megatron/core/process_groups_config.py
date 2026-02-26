@@ -33,6 +33,7 @@ class ProcessGroupCollection:
     Args:
         # Model Parallelism Groups
         tp: Tensor parallel process group
+        kv_tp: KV tensor model parallel process group
         pp: Pipeline parallel process group
         mp: Model parallel group (tensor + pipeline)
         embd: Embedding process group
@@ -69,6 +70,9 @@ class ProcessGroupCollection:
     # Model Parallelism Process Groups
     # _TENSOR_MODEL_PARALLEL_GROUP
     tp: torch.distributed.ProcessGroup = field(init=False)
+
+    # _KV_TENSOR_MODEL_PARALLEL_GROUP
+    kv_tp: torch.distributed.ProcessGroup = field(init=False)
 
     # _PIPELINE_MODEL_PARALLEL_GROUP
     pp: torch.distributed.ProcessGroup = field(init=False)
@@ -165,6 +169,9 @@ class ProcessGroupCollection:
         # Mapping of attribute names to their initialization functions
         pg_to_func = {
             'tp': partial(parallel_state.get_tensor_model_parallel_group, check_initialized=False),
+            'kv_tp': partial(
+                parallel_state.get_kv_tensor_model_parallel_group, check_initialized=False
+            ),
             'pp': partial(
                 parallel_state.get_pipeline_model_parallel_group, check_initialized=False
             ),
